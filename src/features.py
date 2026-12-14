@@ -82,3 +82,25 @@ def extract_features(text):
 def flagged_phrases(text):
     t = text.lower()
     return [p for p in ONE_SIDED_PHRASES if p in t]
+
+
+# Review telemetry is intentionally separate from the legacy trained features.
+# A clause can contain several unrelated periods; do not silently feed a new
+# maximum-duration definition into the existing saved risk models.
+_REVIEW_DURATION = re.compile(
+    r"\b(\d+|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|" +
+    "|".join(_numbers) + r")\s*(?:\((\d+)\)\s*)?(months?|years?)\b", re.I)
+
+def review_durations(text):
+    """All stated month/year periods, converted to months, in text order."""
+    values = []
+    for match in _REVIEW_DURATION.finditer(text):
+        words, digits, unit = match.groups()
+        if digits:
+            value = int(digits)
+        elif words.isdigit():
+            value = int(words)
+        else:
+            value = sum(_numbers[w] for w in re.split(r"[- ]", words.lower()))
+        values.append(value * (12 if unit.lower().startswith("year") else 1))
+    return values
