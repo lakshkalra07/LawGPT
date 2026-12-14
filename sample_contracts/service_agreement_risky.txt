@@ -1,0 +1,17 @@
+SERVICE AGREEMENT
+Between Zentrix Technologies Pvt. Ltd. ("the Client") and Arora Web Solutions ("the Service Provider")
+
+1. PAYMENT
+The Client shall pay the Service Provider INR 75,000 per month within 45 days of receiving an invoice. The Client may revise the fees at its sole discretion and without prior notice. All amounts paid are non-refundable.
+
+2. TERMINATION
+The Client may terminate this Agreement at any time without cause and without prior notice. Upon such termination the Service Provider shall not be entitled to any compensation for work in progress.
+
+3. INDEMNITY
+The Service Provider shall indemnify and hold harmless the Client against all losses, claims and legal costs, regardless of fault, and shall have unlimited liability under this clause.
+
+4. CONFIDENTIALITY
+The Service Provider shall not disclose any business information, customer data or pricing of the Client to any third party. These obligations shall continue in perpetuity.
+
+5. INTELLECTUAL PROPERTY
+All code, designs and documents created by the Service Provider shall belong to the Client. The Service Provider irrevocably assigns all present and future rights to the Client.
