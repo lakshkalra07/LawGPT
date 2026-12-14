@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 
-from features import extract_features, flagged_phrases, FEATURE_COLUMNS
+from features import extract_features, flagged_phrases, FEATURE_COLUMNS, review_durations, parse_amount
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS = os.path.join(ROOT, "models")
@@ -28,7 +28,7 @@ def clean_draft(text):
     return re.sub(r"\(\s*Expected risk\s*:[^)]*\)", "", text, flags=re.I)
 
 def risk_level(score):
-    return "Low" if score < 35 else ("Medium" if score < 60 else "High")
+    return "Low" if score < 40 else ("Medium" if score < 70 else "High")
 
 def split_clauses(text):
     """Preserve numbered sections and their continuation paragraphs."""
@@ -60,6 +60,9 @@ def split_clauses(text):
 
 # Separate review heuristics: keep the trained feature schema unchanged.
 REVIEW_RULES = {
+    "policy changes without notice": r"\b(?:may|reserves? the right to)\s+(?:unilaterally\s+)?(?:amend|modify|change|update|revise)\b[^.]{0,220}\b(?:polic(?:y|ies)|terms|rules|pricing|rate card)\b[^.]{0,220}\bwithout\s+(?:prior\s+|written\s+|advance\s+)*notice\b",
+    "forfeiture of prepaid fees": r"\b(?:forfeiture\s+of|forfeit(?:s|ed)?|loss of)\s+(?:all\s+|any\s+|the\s+)*(?:prepaid|advance|unearned)\s+(?:fees|payments|amounts)\b",
+    "termination penalty for any reason": r"\bterminat\w*\b[^.]{0,160}\b(?:for any reason|regardless of (?:the )?reason)\b[^.]{0,160}\bpenalt(?:y|ies)\b",
     "indefinite unilateral probation extension": r"\bextend\b[^.]{0,100}\bprobation\b[^.]{0,100}\bindefinitely\b[^.]{0,100}\bwithout\b[^.]{0,80}\bconsent\b",
     "unilateral salary reduction": r"\b(?:may|right to)\s+(?:unilaterally\s+)?(?:reduce|cut)\b[^.]{0,100}\b(?:salary|wages|pay)\b[^.]{0,100}\b(?:without\b[^.]{0,60}\bconsent|sole discretion)\b",
     "automatic financial recovery on resignation or notice breach": r"\b(?:recover|deduct|penalty of)\b[^.]{0,100}(?:₹|INR|Rs\.?)\s*[\d,]+[^.]{0,150}\b(?:notice period|resignation|resign)\b",
@@ -102,29 +105,39 @@ HEADING_TYPES = {
     "Other — Renewal": r"renewal(?: and extension)?|extension",
     "Force Majeure": r"force majeure",
     "Warranty": r"warrant(?:y|ies)",
-    "Other — Data Protection": r"data protection|data privacy|personal data",
-    "Other — Amendment": r"unilateral modification|amendment(?: of agreement)?|modifications",
+    "Other — Data Protection": r"data protection|data privacy|personal data|data processing|security safeguards",
+    "Other — Amendment": r"unilateral modification|amendment(?: of agreement)?|modifications|rate card revisions?|pricing revisions?|price adjustments?",
     "Indemnification": r"broad indemnity|indemnification|indemnity",
-    "Payment": r"payment(?: terms| schedule)?|fees(?:,? and payment|, payment)?",
+    "Payment": r"payment(?: terms| schedule)?|fees(?:,? and payment|, payment)?|invoicing",
     "Confidentiality": r"confidentiality|non-disclosure",
     "Termination": r"termination",
     "Intellectual Property": r"intellectual property(?: rights)?",
-    "Non-Compete": r"non[- ]compete",
+    "Non-Compete": r"non[- ]compete|exclusivity|non[- ]solicitation",
     "Dispute Resolution": r"dispute resolution|arbitration",
     "Governing Law": r"governing law",
     "Limitation of Liability": r"limitation of liability",
     "Other — Scope of Services": r"scope of services|scope of work",
+    "Other — Service Delivery": r"service delivery|deliverables and acceptance|delivery and acceptance",
 }
 
 def heading_type(text):
     prefix = re.match(r"^(?:\d+(?:\.\d+)*[.)]?\s+|(?:clause|article|section)\s+\d+[.:]?\s+)", text, re.I)
     if prefix:
-        for label, pattern in HEADING_TYPES.items():
-            if re.match(r"(?:" + pattern + r")(?=\b|[A-Z])", text[prefix.end():], re.I):
-                return label
+        candidate = text[prefix.end():]
+    else:
+        # Also support an explicit heading followed by a period or colon.
+        head = re.match(r"^([^.!?;:\n]{1,100})[.:]\s+", text)
+        if not head or _obligation.search(head.group(1)):
+            return None
+        candidate = head.group(1)
+    for label, pattern in HEADING_TYPES.items():
+        if re.match(r"(?:" + pattern + r")(?=\b|(?-i:[A-Z]))", candidate, re.I):
+            return label
     return None
 
 SEVERITY = {
+    "policy changes without notice": 80, "forfeiture of prepaid fees": 85,
+    "termination penalty for any reason": 85,
     "uncapped indemnity": 90, "unlimited liability": 90,
     "post-termination competitive restraint": 85, "extended non-compete": 85,
     "acceleration of unearned fees": 85, "discretionary modification of terms": 80,
@@ -133,6 +146,9 @@ SEVERITY = {
     "liability for other party's negligence": 85,
 }
 REVISION_GUIDANCE = {
+    "policy changes without notice": "Require advance notice and mutual agreement for material changes; allow exit without penalty.",
+    "forfeiture of prepaid fees": "Refund unused prepaid fees and limit deductions to reasonable documented costs.",
+    "termination penalty for any reason": "Avoid automatic penalties regardless of cause; tie recovery to proportionate documented losses.",
     "uncapped indemnity": "Limit indemnity to defined claims attributable to the indemnifying party; negotiate a reasonable cap and exclusions.",
     "unlimited liability": "Negotiate a proportionate liability cap and clearly defined exceptions.",
     "unilateral arbitrator appointment": "Provide for joint appointment of an independent arbitrator, with a statutory appointment mechanism if agreement fails.",
@@ -154,6 +170,13 @@ def secondary_types(text, primary):
         types.add("Dispute Resolution")
     if re.search(r"\bgoverned by\b[^.]{0,100}\blaws?\b", text, re.I):
         types.add("Governing Law")
+    # A monetary cap is a separate topic even when embedded in indemnity.
+    if re.search(r"\b(?:aggregate |total |maximum )?liabilit(?:y|ies)\b[^.;]{0,160}\b(?:shall not exceed|will not exceed|must not exceed|(?:is|shall be|will be)\s+(?:capped|limited)\s+(?:at|to))\b", text, re.I):
+        types.add("Limitation of Liability")
+    if re.search(r"\b(?:personal data|data processor)\b", text, re.I) and re.search(r"\b(?:process\w*|security|breach|documented instructions)\b", text, re.I):
+        types.add("Other — Data Protection")
+    if "post-termination competitive restraint" in review_flags(text):
+        types.add("Non-Compete")
     return sorted(types)
 
 def completeness(text, category):
@@ -162,7 +185,7 @@ def completeness(text, category):
         for label, pattern in [
             ("breach notification procedure", r"breach.{0,100}notif|notif.{0,100}breach"),
             ("sub-processor safeguards", r"sub[- ]?processor"),
-            ("cross-border transfer conditions", r"(?:transfer|processing).{0,100}(?:outside|adequacy|jurisdiction|safeguard)"),
+            ("cross-border transfer conditions", r"cross[- ]border|(?:transfer|process\w*|stor\w*).{0,100}(?:outside India|outside the country|foreign jurisdiction|another country)|adequacy decision"),
             ("retention and deletion", r"\b(?:delet|eras|retention)\w*"),
         ]:
             if not re.search(pattern, text, re.I):
@@ -221,7 +244,15 @@ class DraftAnalyser:
         if warnings:
             score = max(score, max(SEVERITY.get(w, 70) for w in warnings))
             level = "High"
-        checks = completeness(text, ctype)
+        categories = secondary_types(text, ctype)
+        if ctype == "Uncertain":
+            supported = [cat for cat in categories if cat != "Uncertain"]
+            if supported:
+                ctype = ml_type if ml_type in supported else supported[0]
+                conf = float(proba[list(self.clf.classes_).index(ctype)]) if ctype in self.clf.classes_ else 0.0
+                categories = secondary_types(text, ctype)
+        checks = list(dict.fromkeys(check for category in categories for check in completeness(text, category)))
+        durations = review_durations(text)
         if checks:
             score = max(score, 45.0)
         score = round(score, 1)
@@ -234,7 +265,8 @@ class DraftAnalyser:
             "flags": list(dict.fromkeys(flagged_phrases(text) + warnings)),
             "review_flags": warnings, "ml_score": ml_score, "ml_level": ml_level, "features": feats.iloc[0].to_dict(),
             "suggestion": None, "similarity": None,
-            "categories": secondary_types(text, ctype), "completeness": checks,
+            "categories": categories, "completeness": checks,
+            "review_telemetry": {"duration_months_all": durations, "maximum_duration_months": max(durations, default=0), "largest_rupee_amount": parse_amount(text)},
             "guidance": list(dict.fromkeys(REVISION_GUIDANCE[w] for w in warnings if w in REVISION_GUIDANCE)),
         }
         if (score >= 50 or level == "High") and ctype in self.clf.classes_:
@@ -268,14 +300,14 @@ class DraftAnalyser:
         uncapped = any("uncapped indemnity" in c["review_flags"] or "unlimited liability" in c["review_flags"] for c in clauses)
         if uncapped:
             for c in clauses:
-                if c["clause_type"] == "Limitation of Liability":
+                if "Limitation of Liability" in c["categories"]:
                     c["completeness"].append("Check whether this cap applies to the separate uncapped obligation and both parties.")
                     c["risk_score"] = max(c["risk_score"], 55.0)
                     c["risk_level"] = risk_level(c["risk_score"])
         scores = [c["risk_score"] for c in clauses]
         # overall: average pulled towards the worst clause (one terrible clause matters)
         overall = round(0.5 * np.mean(scores) + 0.5 * max(scores), 1)
-        level = "Low" if overall < 35 else ("Medium" if overall < 60 else "High")
+        level = risk_level(overall)
         present = {category for c in clauses for category in c["categories"]}
         return {"clauses": clauses, "skipped": [s["text"] for s in skipped],
                 "overall_score": overall, "overall_level": level,
