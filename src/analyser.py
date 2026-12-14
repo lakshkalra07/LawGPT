@@ -20,20 +20,49 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS = os.path.join(ROOT, "models")
 
 
+_heading = re.compile(r"^\s*(?:#{1,6}\s+|(?:clause|article|section)\s+\d+\b|\d+(?:\.\d+)*(?:[.)]|\s))", re.I)
+_obligation = re.compile(r"\b(?:shall|must|may|agrees?|will|is entitled|are required|reserves the right)\b", re.I)
+_footer = re.compile(r"^(?:in witness whereof|signatures?\s*:|signed by\b|client\s*:|service provider\s*:)", re.I)
+
 def split_clauses(text):
-    """Split a draft into clauses using numbered headings / blank lines.
-    Short heading-only lines (e.g. '4. TERMINATION') are merged into the next paragraph."""
-    text = text.replace("\r", "")
-    parts = re.split(r"\n\s*\n|\n(?=\s*(?:\d+(?:\.\d+)*[.)]|Clause\s+\d+|Article\s+\d+)\s)", text, flags=re.I)
-    parts = [re.sub(r"\s+", " ", p).strip() for p in parts if p and p.strip()]
-    clauses, carry = [], ""
-    for p in parts:
-        if len(p.split()) < 6:          # heading -> attach to the next block
-            carry = (carry + " " + p).strip()
+    """Preserve numbered sections and their continuation paragraphs."""
+    lines = text.replace("\r", "").splitlines()
+    numbered = any(_heading.match(line) and not re.match(r"^\s*#\s+[^0-9]", line) for line in lines)
+    parts, current = [], []
+    def flush():
+        if current:
+            parts.append(" ".join(current))
+            current.clear()
+    for raw in lines:
+        line = raw.strip()
+        if _footer.match(line):
+            flush()
+            break
+        if not line:
+            if not numbered and current and _obligation.search(" ".join(current)):
+                flush()
             continue
-        clauses.append((carry + " " + p).strip() if carry else p)
-        carry = ""
-    return clauses
+        if _heading.match(line):
+            flush()
+        line = re.sub(r"^#{1,6}\s+", "", line).replace("**", "")
+        current.append(line)
+    flush()
+    return [re.sub(r"\s+", " ", p).strip() for p in parts if p.strip()]
+
+# Separate review heuristics: keep the trained feature schema unchanged.
+REVIEW_RULES = {
+    "unlimited liability": r"\bunlimited liability\b",
+    "termination without notice": r"\bterminat\w*\b[^.]{0,180}\bwithout (?:prior )?notice\b",
+    "payment withholding at sole discretion": r"\b(?:withhold|delay)\b[^.]{0,180}\bsole discretion\b",
+    "forfeiture of outstanding payments": r"\bforfeit\b[^.]{0,80}\bpayments?\b",
+    "unilateral modification": r"\bunilateral right\b[^.]{0,180}\b(?:modify|amend|change)\b",
+    "liability for other party's negligence": r"\birrespective of whether\b[^.]{0,180}\bnegligence\b",
+    "transfer of pre-existing intellectual property": r"\b(?:include|transfer|assign)\b[^.]{0,100}\bpre-existing intellectual property\b",
+    "extended non-compete": r"\b(?:compet\w*|competing organisation)\b[^.]{0,180}\b(?:five|[5-9]|\d{2,})\s+years\b",
+}
+
+def review_flags(text):
+    return [label for label, pattern in REVIEW_RULES.items() if re.search(pattern, text, re.I)]
 
 
 class DraftAnalyser:
@@ -61,11 +90,17 @@ class DraftAnalyser:
         feats = pd.DataFrame([extract_features(text)])[FEATURE_COLUMNS]
         score = float(np.clip(self.reg.predict(feats)[0], 0, 100))
         level = self.risk_clf.predict(feats)[0]
+        warnings = review_flags(text)
+        ml_score, ml_level = round(score, 1), level
+        if warnings:
+            score = max(score, 70.0)
+            level = "High"
         out = {
             "text": text, "clause_type": ctype, "confidence": conf,
             "runner_up": self.clf.classes_[order[1]],
             "risk_score": round(score, 1), "risk_level": level,
-            "flags": flagged_phrases(text), "features": feats.iloc[0].to_dict(),
+            "flags": list(dict.fromkeys(flagged_phrases(text) + warnings)),
+            "review_flags": warnings, "ml_score": ml_score, "ml_level": ml_level, "features": feats.iloc[0].to_dict(),
             "suggestion": None, "similarity": None,
         }
         if score >= 50 or level == "High":
@@ -86,8 +121,9 @@ class DraftAnalyser:
         clauses, skipped = [], []
         for c in split_clauses(draft):
             r = self.analyse_clause(c)
-            # title blocks / party details / recitals: the classifier is unsure -> not a clause
-            (clauses if r["confidence"] >= min_conf else skipped).append(r)
+            # Classification uncertainty is not evidence that a clause is absent.
+            substantive = bool(_obligation.search(c) or r["flags"] or re.match(r"^\d+(?:\.\d+)*[.)]", c))
+            (clauses if substantive or r["confidence"] >= min_conf else skipped).append(r)
         if not clauses:
             return {"clauses": [], "overall_score": 0, "overall_level": "N/A", "missing": []}
         scores = [c["risk_score"] for c in clauses]
