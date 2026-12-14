@@ -104,7 +104,7 @@ if st.button("Analyse draft", type="primary") and draft.strip():
 
     st.subheader("Clause-by-clause review")
     for i, c in enumerate(rep["clauses"], 1):
-        head = f"{i}. {c['clause_type']} — risk {c['risk_score']} ({c['risk_level']})"
+        head = f"{i}. {' / '.join(c.get('categories', [c['clause_type']]))} — risk {c['risk_score']} ({c['risk_level']})"
         with st.expander(head, expanded=c["risk_level"] == "High"):
             st.write(f"**{c['risk_level']} risk** · {c['clause_type']}")
             st.caption(f"ML classification: {c['ml_type']} ({c['ml_confidence']:.0%}); runner-up: {c['runner_up']}.")
@@ -126,6 +126,7 @@ if st.button("Analyse draft", type="primary") and draft.strip():
                         f"similarity {c['similarity']:.2f}):\n\n{c['suggestion']}")
             elif c["risk_level"] == "High" or c["risk_score"] >= 50:
                 st.warning("No sufficiently relevant screened alternative found. Seek a tailored revision.")
+            st.caption("Additional contextual telemetry (not legacy ML inputs): " + str(c.get("telemetry", {})))
             st.caption("Features used by the risk model: " +
                        ", ".join(f"{k}={v:g}" for k, v in c["features"].items()))
 
