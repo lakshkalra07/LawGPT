@@ -15,6 +15,7 @@ import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 
 from features import extract_features, flagged_phrases, FEATURE_COLUMNS
+from contextual_features import contextual
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS = os.path.join(ROOT, "models")
@@ -189,9 +190,11 @@ class DraftAnalyser:
         distances, indices = nn.kneighbors(self.vec.transform([text]))
         for distance, index in zip(distances[0], indices[0]):
             similarity = float(1 - distance)
-            if similarity < 0.40:
+            if similarity < 0.65:
                 break
             candidate = self.bank.iloc[idx[index]]["clause_text"]
+            if "unilateral arbitrator appointment" in review_flags(text) and not re.search(r"jointly appoint|mutual(?:ly)? agree|appointed by mutual", candidate, re.I):
+                continue
             if review_flags(candidate) or flagged_phrases(candidate):
                 continue
             features = pd.DataFrame([extract_features(candidate)])[FEATURE_COLUMNS]
@@ -217,10 +220,16 @@ class DraftAnalyser:
         score = float(np.clip(self.reg.predict(feats)[0], 0, 100))
         level = self.risk_clf.predict(feats)[0]
         warnings = review_flags(text)
+        telemetry = contextual(text, warnings)
+        if ctype == "Governing Law" and ml_type == "Dispute Resolution" and "Dispute Resolution" in secondary_types(text, ctype):
+            ctype = ml_type
+            conf = float(proba[order[0]])
         ml_score, ml_level = round(score, 1), level
         if warnings:
             score = max(score, max(SEVERITY.get(w, 70) for w in warnings))
             level = "High"
+        if telemetry["notice_period_difference"] and ctype == "Termination":
+            score = max(score, 45.0 if telemetry["notice_period_difference"] <= 30 else 65.0)
         checks = completeness(text, ctype)
         if checks:
             score = max(score, 45.0)
@@ -234,7 +243,7 @@ class DraftAnalyser:
             "flags": list(dict.fromkeys(flagged_phrases(text) + warnings)),
             "review_flags": warnings, "ml_score": ml_score, "ml_level": ml_level, "features": feats.iloc[0].to_dict(),
             "suggestion": None, "similarity": None,
-            "categories": secondary_types(text, ctype), "completeness": checks,
+            "categories": secondary_types(text, ctype), "telemetry": telemetry, "completeness": checks,
             "guidance": list(dict.fromkeys(REVISION_GUIDANCE[w] for w in warnings if w in REVISION_GUIDANCE)),
         }
         if (score >= 50 or level == "High") and ctype in self.clf.classes_:
