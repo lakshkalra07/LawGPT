@@ -51,6 +51,9 @@ def split_clauses(text):
 
 # Separate review heuristics: keep the trained feature schema unchanged.
 REVIEW_RULES = {
+    "indefinite unilateral probation extension": r"\bextend\b[^.]{0,100}\bprobation\b[^.]{0,100}\bindefinitely\b[^.]{0,100}\bwithout\b[^.]{0,80}\bconsent\b",
+    "unilateral salary reduction": r"\b(?:may|right to)\s+(?:unilaterally\s+)?(?:reduce|cut)\b[^.]{0,100}\b(?:salary|wages|pay)\b[^.]{0,100}\b(?:without\b[^.]{0,60}\bconsent|sole discretion)\b",
+    "automatic financial recovery on resignation or notice breach": r"\b(?:recover|deduct|penalty of)\b[^.]{0,100}(?:₹|INR|Rs\.?)\s*[\d,]+[^.]{0,150}\b(?:notice period|resignation|resign)\b",
     "unlimited liability": r"\bunlimited liability\b",
     "termination without notice": r"\bterminat\w*\b[^.]{0,180}\bwithout (?:prior )?notice\b",
     "payment withholding at sole discretion": r"\b(?:withhold|delay)\b[^.]{0,180}\bsole discretion\b",
@@ -62,10 +65,29 @@ REVIEW_RULES = {
 }
 
 def review_flags(text):
-    return [label for label, pattern in REVIEW_RULES.items() if re.search(pattern, text, re.I)]
+    flags = []
+    for label, pattern in REVIEW_RULES.items():
+        for match in re.finditer(pattern, text, re.I):
+            before = text[max(0, match.start()-70):match.start()]
+            if re.search(r"\b(?:no|not|never|neither|prohibits?)\b[^.;]{0,35}$", before, re.I):
+                continue
+            flags.append(label)
+            break
+    return flags
 
 
 HEADING_TYPES = {
+    "Other — Employment Responsibilities": r"employment and responsibilities|employment duties|job responsibilities",
+    "Other — Probation": r"probation(?: period)?",
+    "Other — Leave and Benefits": r"leave and benefits|annual leave|employee benefits",
+    "Other — Working Hours": r"working hours|work schedule",
+    "Other — Employment Bond": r"employment bond|service bond|training bond",
+    "Other — Salary Revision": r"salary revision|salary review",
+    "Other — Notice Period": r"notice period|resignation notice",
+    "Other — Performance Evaluation": r"performance evaluation|performance review",
+    "Other — Renewal": r"renewal(?: and extension)?|extension",
+    "Force Majeure": r"force majeure",
+    "Warranty": r"warrant(?:y|ies)",
     "Payment": r"payment(?: terms| schedule)?|fees(?: and payment)?",
     "Confidentiality": r"confidentiality|non-disclosure",
     "Termination": r"termination",
@@ -165,7 +187,7 @@ class DraftAnalyser:
         for c in split_clauses(draft):
             r = self.analyse_clause(c)
             # Classification uncertainty is not evidence that a clause is absent.
-            substantive = bool(_obligation.search(c) or r["flags"] or re.match(r"^\d+(?:\.\d+)*[.)]", c))
+            substantive = bool(_obligation.search(c) or r["flags"] or heading_type(c) or re.match(r"^\d+(?:\.\d+)*[.)]", c))
             (clauses if substantive or r["confidence"] >= min_conf else skipped).append(r)
         if not clauses:
             return {"clauses": [], "overall_score": 0, "overall_level": "N/A", "missing": []}
