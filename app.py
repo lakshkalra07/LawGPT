@@ -7,6 +7,10 @@ import os
 import sys
 
 import pandas as pd
+import altair as alt
+from io import BytesIO
+from pypdf import PdfReader
+from docx import Document
 import streamlit as st
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
@@ -30,11 +34,36 @@ with st.sidebar:
     st.header("Input")
     samples = sorted(f for f in os.listdir(SAMPLES) if f.endswith(".txt"))
     choice = st.selectbox("Load a sample draft", ["(none)"] + samples)
-    upload = st.file_uploader("…or upload a .txt draft", type=["txt"])
+    upload = st.file_uploader("Upload a contract (TXT, PDF or DOCX)", type=["txt", "pdf", "docx"])
 
 default = ""
 if upload is not None:
-    default = upload.read().decode("utf-8", errors="ignore")
+    try:
+        if upload.size > 20 * 1024 * 1024:
+            raise ValueError("Please upload a document smaller than 20 MB.")
+        raw = upload.getvalue()
+        ext = upload.name.rsplit(".", 1)[-1].lower()
+        if ext == "pdf":
+            reader = PdfReader(BytesIO(raw))
+            if reader.is_encrypted:
+                raise ValueError("Encrypted PDFs are not supported.")
+            if len(reader.pages) > 200:
+                raise ValueError("Please upload a PDF of at most 200 pages.")
+            default = "\n\n".join(page.extract_text() or "" for page in reader.pages)
+            if not default.strip():
+                raise ValueError("No selectable text found. Scanned PDFs require OCR before upload.")
+        elif ext == "docx":
+            doc = Document(BytesIO(raw))
+            default = "\n\n".join(p.text for p in doc.paragraphs if p.text.strip())
+            if doc.tables:
+                st.warning("DOCX tables are not included in analysis. Paste relevant table text manually.")
+        else:
+            default = raw.decode("utf-8-sig", errors="replace")
+        if not default.strip():
+            raise ValueError("The document contains no readable text.")
+    except Exception as exc:
+        st.error(f"Unable to read document: {exc}")
+        st.stop()
 elif choice != "(none)":
     default = open(os.path.join(SAMPLES, choice), encoding="utf-8").read()
 
@@ -56,7 +85,17 @@ if st.button("Analyse draft", type="primary") and draft.strip():
     summary = pd.DataFrame([{"#": i, "Clause type": c["clause_type"], "Confidence": f"{c['confidence']:.0%}",
                              "Risk score": c["risk_score"], "Risk level": c["risk_level"]}
                             for i, c in enumerate(rep["clauses"], 1)])
-    st.bar_chart(summary.set_index("#")["Risk score"], height=200)
+    high_count = sum(c["risk_level"] == "High" for c in rep["clauses"])
+    if high_count >= 2:
+        st.error(f"Priority review: {high_count} high-risk clauses detected. The aggregate score may conceal individual risks.")
+    st.caption("Aggregate score combines mean and maximum clause scores. Rule-based flags can raise individual scores to 70; this is a heuristic, not a calibrated legal risk probability.")
+    chart = alt.Chart(summary).mark_bar().encode(
+        x=alt.X("#:O", title="Clause number"),
+        y=alt.Y("Risk score:Q", scale=alt.Scale(domain=[0, 100])),
+        color=alt.Color("Risk level:N", scale=alt.Scale(domain=list(COLOR), range=list(COLOR.values()))),
+        tooltip=["#", "Clause type", "Risk score", "Risk level"]
+    ).properties(height=240)
+    st.altair_chart(chart, use_container_width=True)
 
     if rep.get("skipped"):
         st.caption("Skipped (title / party details, not a clause): " + " | ".join(s[:60] + "…" for s in rep["skipped"]))
@@ -65,15 +104,21 @@ if st.button("Analyse draft", type="primary") and draft.strip():
     for i, c in enumerate(rep["clauses"], 1):
         head = f"{i}. {c['clause_type']} — risk {c['risk_score']} ({c['risk_level']})"
         with st.expander(head, expanded=c["risk_level"] == "High"):
-            st.markdown(f"<span style='color:{COLOR[c['risk_level']]};font-weight:600'>{c['risk_level']} risk"
-                        f"</span> · classified as **{c['clause_type']}** with {c['confidence']:.0%} confidence "
-                        f"(runner-up: {c['runner_up']})", unsafe_allow_html=True)
+            st.write(f"**{c['risk_level']} risk** · {c['clause_type']}")
+            st.caption(f"ML classification: {c['ml_type']} ({c['ml_confidence']:.0%}); runner-up: {c['runner_up']}.")
+            if c.get("heading_type"):
+                st.caption("Final category assisted by the explicit clause heading.")
+            st.write(f"Original ML risk: {c['ml_score']}/100 ({c['ml_level']}) · Final risk: {c['risk_score']}/100 ({c['risk_level']})")
+            if c.get("review_flags"):
+                st.caption("Rule-based review triggers: " + ", ".join(c["review_flags"]))
             st.write(c["text"])
             if c["flags"]:
                 st.error("One-sided wording: " + ", ".join(f"“{f}”" for f in c["flags"]))
             if c["suggestion"]:
-                st.info(f"**Safer alternative** (most similar low-risk clause in the bank, "
+                st.info(f"**Candidate alternative — review before use** (screened example from the bank, "
                         f"similarity {c['similarity']:.2f}):\n\n{c['suggestion']}")
+            elif c["risk_level"] == "High" or c["risk_score"] >= 50:
+                st.warning("No sufficiently relevant screened alternative found. Seek a tailored revision.")
             st.caption("Features used by the risk model: " +
                        ", ".join(f"{k}={v:g}" for k, v in c["features"].items()))
 
