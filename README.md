@@ -1,5 +1,8 @@
 # ⚖️ LawGPT — ML-based Contract Draft Analyser
 
+**Live Demo:** [lawgpt-aibot.streamlit.app](https://lawgpt-aibot.streamlit.app)
+
+
 LawGPT reads a contract draft and, for every clause:
 
 1. **identifies the clause type** (Termination, Confidentiality, Payment, … 10 types),
