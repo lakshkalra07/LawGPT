@@ -26,6 +26,8 @@ _footer = re.compile(r"^(?:in witness whereof|signatures?\s*:|signed by\b|client
 
 def split_clauses(text):
     """Preserve numbered sections and their continuation paragraphs."""
+    # Explicit numbered headings can occur inline in copied PDF or web text.
+    text = re.sub(r"(?i)(?=(?:clause|article|section)\s+\d+(?:\.\d+)*\s*:)", "\n", text)
     lines = text.replace("\r", "").splitlines()
     numbered = any(_heading.match(line) and not re.match(r"^\s*#\s+[^0-9]", line) for line in lines)
     parts, current = [], []
@@ -54,6 +56,11 @@ REVIEW_RULES = {
     "indefinite unilateral probation extension": r"\bextend\b[^.]{0,100}\bprobation\b[^.]{0,100}\bindefinitely\b[^.]{0,100}\bwithout\b[^.]{0,80}\bconsent\b",
     "unilateral salary reduction": r"\b(?:may|right to)\s+(?:unilaterally\s+)?(?:reduce|cut)\b[^.]{0,100}\b(?:salary|wages|pay)\b[^.]{0,100}\b(?:without\b[^.]{0,60}\bconsent|sole discretion)\b",
     "automatic financial recovery on resignation or notice breach": r"\b(?:recover|deduct|penalty of)\b[^.]{0,100}(?:₹|INR|Rs\.?)\s*[\d,]+[^.]{0,150}\b(?:notice period|resignation|resign)\b",
+    "discretionary modification of terms": r"\b(?:right to|may)\s+(?:unilaterally\s+)?(?:modify|change|amend)\b[^.]{0,300}\bsole discretion\b",
+    "uncapped indemnity": r"\bindemnif\w*\b[^.]{0,1000}\bwithout any (?:monetary |financial )?(?:cap|limit)\b",
+    "post-termination competitive restraint": r"(?=[\s\S]*\b(?:shall not|must not)\b)(?=[\s\S]*\bcompet\w*\b)(?=[\s\S]*\b(?:following|after)\b[^.]{0,100}\b(?:termination|expiration)\b)[\s\S]+",
+    "acceleration of unearned fees": r"\bacceleration\b[^.]{0,100}\bunearned fees\b",
+    "unilateral arbitrator appointment": r"\bsole arbitrator\b[^.]{0,100}\bappointed by\b[^.]{0,100}\b(?:vendor|client|employer|supplier|company)(?:'s|’s)?\b",
     "unlimited liability": r"\bunlimited liability\b",
     "termination without notice": r"\bterminat\w*\b[^.]{0,180}\bwithout (?:prior )?notice\b",
     "payment withholding at sole discretion": r"\b(?:withhold|delay)\b[^.]{0,180}\bsole discretion\b",
@@ -88,24 +95,25 @@ HEADING_TYPES = {
     "Other — Renewal": r"renewal(?: and extension)?|extension",
     "Force Majeure": r"force majeure",
     "Warranty": r"warrant(?:y|ies)",
-    "Payment": r"payment(?: terms| schedule)?|fees(?: and payment)?",
+    "Other — Data Protection": r"data protection|data privacy|personal data",
+    "Other — Amendment": r"unilateral modification|amendment(?: of agreement)?|modifications",
+    "Indemnification": r"broad indemnity|indemnification|indemnity",
+    "Payment": r"payment(?: terms| schedule)?|fees(?:,? and payment|, payment)?",
     "Confidentiality": r"confidentiality|non-disclosure",
     "Termination": r"termination",
     "Intellectual Property": r"intellectual property(?: rights)?",
-    "Indemnification": r"indemnification|indemnity",
     "Non-Compete": r"non[- ]compete",
     "Dispute Resolution": r"dispute resolution|arbitration",
     "Governing Law": r"governing law",
     "Limitation of Liability": r"limitation of liability",
     "Other — Scope of Services": r"scope of services|scope of work",
-    "Other — Amendment": r"amendment(?: of agreement)?|modifications",
 }
 
 def heading_type(text):
     prefix = re.match(r"^(?:\d+(?:\.\d+)*[.)]?\s+|(?:clause|article|section)\s+\d+[.:]?\s+)", text, re.I)
     if prefix:
         for label, pattern in HEADING_TYPES.items():
-            if re.match(r"(?:" + pattern + r")\b", text[prefix.end():], re.I):
+            if re.match(r"(?:" + pattern + r")(?=\b|[A-Z])", text[prefix.end():], re.I):
                 return label
     return None
 
@@ -159,6 +167,8 @@ class DraftAnalyser:
         if warnings:
             score = max(score, 70.0)
             level = "High"
+        score = round(score, 1)
+        level = "Low" if score < 35 else ("Medium" if score < 60 else "High")
         out = {
             "text": text, "clause_type": ctype, "confidence": conf,
             "runner_up": self.clf.classes_[order[1]], "ml_type": ml_type,
