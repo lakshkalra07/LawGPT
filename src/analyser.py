@@ -24,8 +24,15 @@ _heading = re.compile(r"^\s*(?:#{1,6}\s+|(?:clause|article|section)\s+\d+\b|\d+(
 _obligation = re.compile(r"\b(?:shall|must|may|agrees?|will|is entitled|are required|reserves the right)\b", re.I)
 _footer = re.compile(r"^(?:in witness whereof|signatures?\s*:|signed by\b|client\s*:|service provider\s*:)", re.I)
 
+def clean_draft(text):
+    return re.sub(r"\(\s*Expected risk\s*:[^)]*\)", "", text, flags=re.I)
+
+def risk_level(score):
+    return "Low" if score < 35 else ("Medium" if score < 60 else "High")
+
 def split_clauses(text):
     """Preserve numbered sections and their continuation paragraphs."""
+    text = clean_draft(text)
     # Explicit numbered headings can occur inline in copied PDF or web text.
     text = re.sub(r"(?i)(?=(?:clause|article|section)\s+\d+(?:\.\d+)*\s*:)", "\n", text)
     lines = text.replace("\r", "").splitlines()
@@ -117,6 +124,53 @@ def heading_type(text):
                 return label
     return None
 
+SEVERITY = {
+    "uncapped indemnity": 90, "unlimited liability": 90,
+    "post-termination competitive restraint": 85, "extended non-compete": 85,
+    "acceleration of unearned fees": 85, "discretionary modification of terms": 80,
+    "unilateral modification": 80, "unilateral arbitrator appointment": 75,
+    "indefinite unilateral probation extension": 80,
+    "liability for other party's negligence": 85,
+}
+REVISION_GUIDANCE = {
+    "uncapped indemnity": "Limit indemnity to defined claims attributable to the indemnifying party; negotiate a reasonable cap and exclusions.",
+    "unlimited liability": "Negotiate a proportionate liability cap and clearly defined exceptions.",
+    "unilateral arbitrator appointment": "Provide for joint appointment of an independent arbitrator, with a statutory appointment mechanism if agreement fails.",
+    "post-termination competitive restraint": "Remove broad post-termination restrictions; consider narrowly tailored confidentiality protections instead.",
+    "extended non-compete": "Review enforceability and remove or narrow the restraint.",
+    "acceleration of unearned fees": "Use reciprocal termination rights and proportionate documented exit costs; address refunds for unused services.",
+    "discretionary modification of terms": "Require written agreement for material changes, with reasonable notice and an exit right.",
+    "unilateral modification": "Require mutual written consent for material amendments.",
+    "indefinite unilateral probation extension": "Set a defined maximum probation period and written extension criteria.",
+    "payment withholding at sole discretion": "Require timely payment of undisputed amounts and a documented dispute procedure.",
+    "termination without notice": "Specify reasonable reciprocal notice and narrowly defined exceptions.",
+    "automatic financial recovery on resignation or notice breach": "Limit recovery to lawful, documented and proportionate costs.",
+    "liability for other party's negligence": "Allocate liability according to each party's responsibility.",
+}
+
+def secondary_types(text, primary):
+    types = {primary}
+    if re.search(r"\b(?:arbitration|dispute resolution)\b", text, re.I) and re.search(r"\b(?:shall|must|will|referred)\b", text, re.I):
+        types.add("Dispute Resolution")
+    if re.search(r"\bgoverned by\b[^.]{0,100}\blaws?\b", text, re.I):
+        types.add("Governing Law")
+    return sorted(types)
+
+def completeness(text, category):
+    checks = []
+    if category == "Other — Data Protection":
+        for label, pattern in [
+            ("breach notification procedure", r"breach.{0,100}notif|notif.{0,100}breach"),
+            ("sub-processor safeguards", r"sub[- ]?processor"),
+            ("cross-border transfer conditions", r"(?:transfer|processing).{0,100}(?:outside|adequacy|jurisdiction|safeguard)"),
+            ("retention and deletion", r"\b(?:delet|eras|retention)\w*"),
+        ]:
+            if not re.search(pattern, text, re.I):
+                checks.append(label)
+    if category == "Limitation of Liability" and re.search(r"liquidated damages", text, re.I) and re.search(r"not specified|unclear|ambiguous", text, re.I):
+        checks.append("clarify whether liquidated damages count toward the liability cap")
+    return checks
+
 class DraftAnalyser:
     def __init__(self, models_dir=MODELS):
         self.clf = joblib.load(os.path.join(models_dir, "clause_classifier.joblib"))
@@ -165,10 +219,13 @@ class DraftAnalyser:
         warnings = review_flags(text)
         ml_score, ml_level = round(score, 1), level
         if warnings:
-            score = max(score, 70.0)
+            score = max(score, max(SEVERITY.get(w, 70) for w in warnings))
             level = "High"
+        checks = completeness(text, ctype)
+        if checks:
+            score = max(score, 45.0)
         score = round(score, 1)
-        level = "Low" if score < 35 else ("Medium" if score < 60 else "High")
+        level = risk_level(score)
         out = {
             "text": text, "clause_type": ctype, "confidence": conf,
             "runner_up": self.clf.classes_[order[1]], "ml_type": ml_type,
@@ -177,6 +234,8 @@ class DraftAnalyser:
             "flags": list(dict.fromkeys(flagged_phrases(text) + warnings)),
             "review_flags": warnings, "ml_score": ml_score, "ml_level": ml_level, "features": feats.iloc[0].to_dict(),
             "suggestion": None, "similarity": None,
+            "categories": secondary_types(text, ctype), "completeness": checks,
+            "guidance": list(dict.fromkeys(REVISION_GUIDANCE[w] for w in warnings if w in REVISION_GUIDANCE)),
         }
         if (score >= 50 or level == "High") and ctype in self.clf.classes_:
             out["suggestion"], out["similarity"] = self.safer_alternative(text, ctype)
@@ -194,18 +253,36 @@ class DraftAnalyser:
 
     def analyse(self, draft, min_conf=0.35):
         clauses, skipped = [], []
-        for c in split_clauses(draft):
+        parts = split_clauses(draft)
+        for i, c in enumerate(parts):
+            if i == 0 and len(parts) > 1 and not _heading.match(c) and not _obligation.search(c) and re.search(r"\bagreement\b|\bbetween\b|registered office", c, re.I):
+                skipped.append({"text": c})
+                continue
             r = self.analyse_clause(c)
             # Classification uncertainty is not evidence that a clause is absent.
             substantive = bool(_obligation.search(c) or r["flags"] or heading_type(c) or re.match(r"^\d+(?:\.\d+)*[.)]", c))
             (clauses if substantive or r["confidence"] >= min_conf else skipped).append(r)
         if not clauses:
             return {"clauses": [], "overall_score": 0, "overall_level": "N/A", "missing": []}
+        # Cross-clause checks: a cap in one clause may not cover indemnity.
+        uncapped = any("uncapped indemnity" in c["review_flags"] or "unlimited liability" in c["review_flags"] for c in clauses)
+        if uncapped:
+            for c in clauses:
+                if c["clause_type"] == "Limitation of Liability":
+                    c["completeness"].append("Check whether this cap applies to the separate uncapped obligation and both parties.")
+                    c["risk_score"] = max(c["risk_score"], 55.0)
+                    c["risk_level"] = risk_level(c["risk_score"])
         scores = [c["risk_score"] for c in clauses]
         # overall: average pulled towards the worst clause (one terrible clause matters)
         overall = round(0.5 * np.mean(scores) + 0.5 * max(scores), 1)
         level = "Low" if overall < 35 else ("Medium" if overall < 60 else "High")
-        present = {c["clause_type"] for c in clauses if c["clause_type"] in self.clf.classes_}
+        present = {category for c in clauses for category in c["categories"]}
         return {"clauses": clauses, "skipped": [s["text"] for s in skipped],
                 "overall_score": overall, "overall_level": level,
-                "present_types": sorted(present), "missing": self.recommend_missing(present)}
+                "present_types": sorted(present), "missing": self.recommend_missing(present),
+                "checklist": [label for label in (
+                    ["Force Majeure", "Warranty", "Confidentiality", "Limitation of Liability", "Dispute Resolution"]
+                    if re.search(r"\b(?:services agreement|statement of work|vendor)\b", draft, re.I) else
+                    ["Confidentiality", "Termination", "Other — Leave and Benefits"]
+                    if re.search(r"\bemployment agreement\b", draft, re.I) else []
+                ) if label not in present]}
