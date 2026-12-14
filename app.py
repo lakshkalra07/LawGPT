@@ -90,7 +90,7 @@ if st.button("Analyse draft", type="primary") and draft.strip():
     high_count = sum(c["risk_level"] == "High" for c in rep["clauses"])
     if high_count >= 1:
         st.error(f"Priority review: {high_count} high-risk clauses detected. The aggregate score may conceal individual risks.")
-    st.caption("Aggregate score combines mean and maximum clause scores. Rule-based flags and completeness checks can raise individual scores; this is a heuristic, not a calibrated legal risk probability.")
+    st.caption("Aggregate score combines mean and maximum clause scores. Final clause and overall bands: Low <40, Medium 40 to <70, High ≥70. Rule-based floors and completeness checks are heuristic, not calibrated legal risk probabilities.")
     chart = alt.Chart(summary).mark_bar().encode(
         x=alt.X("#:O", title="Clause number"),
         y=alt.Y("Risk score:Q", scale=alt.Scale(domain=[0, 100])),
@@ -110,7 +110,7 @@ if st.button("Analyse draft", type="primary") and draft.strip():
             st.caption(f"ML classification: {c['ml_type']} ({c['ml_confidence']:.0%}); runner-up: {c['runner_up']}.")
             if c.get("heading_type"):
                 st.caption("Final category assisted by the explicit clause heading.")
-            st.write(f"Original ML risk: {c['ml_score']}/100 ({c['ml_level']}) · Final risk: {c['risk_score']}/100 ({c['risk_level']})")
+            st.write(f"Original ML score: {c['ml_score']}/100 (trained RF tier: {c['ml_level']}) · Final risk: {c['risk_score']}/100 ({c['risk_level']})")
             if c.get("review_flags"):
                 st.caption("Rule-based review triggers: " + ", ".join(c["review_flags"]))
             st.caption("Recognised categories: " + ", ".join(c.get("categories", [c["clause_type"]])))
@@ -126,7 +126,9 @@ if st.button("Analyse draft", type="primary") and draft.strip():
                         f"similarity {c['similarity']:.2f}):\n\n{c['suggestion']}")
             elif c["risk_level"] == "High" or c["risk_score"] >= 50:
                 st.warning("No sufficiently relevant screened alternative found. Seek a tailored revision.")
-            st.caption("Features used by the risk model: " +
+            telemetry = c.get("review_telemetry", {})
+            st.caption(f"Additional review telemetry (not trained model inputs): all durations in months = {telemetry.get('duration_months_all', [])}; maximum duration = {telemetry.get('maximum_duration_months', 0)} months; largest stated rupee amount = INR {telemetry.get('largest_rupee_amount', 0):,}.")
+            st.caption("Legacy features used by the trained risk model: " +
                        ", ".join(f"{k}={v:g}" for k, v in c["features"].items()))
 
     st.subheader("Clauses you may be missing")
