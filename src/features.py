@@ -39,8 +39,14 @@ FEATURE_COLUMNS = [
 ]
 
 _amount_re = re.compile(r"(?:inr|rs\.?|₹)\s*([\d,]+)", re.I)
-_days_re = re.compile(r"(\d+)\s*\)?\s*days", re.I)
-_dur_re = re.compile(r"(\d+)\s*\)?\s*(months|years)", re.I)
+_numbers = dict(zip("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(), range(21)))
+_number = r"(?:\d+|" + "|".join(_numbers) + r"|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+_numbers.update(dict(zip("thirty forty fifty sixty seventy eighty ninety".split(), range(30, 100, 10))))
+_days_re = re.compile(r"\b(" + _number + r")\s*\)?\s*days?\b", re.I)
+_dur_re = re.compile(r"\b(" + _number + r")\s*\)?\s*(months?|years?)\b", re.I)
+
+def number_value(value):
+    return int(value) if value.isdigit() else _numbers[value.lower()]
 
 
 def parse_amount(text):
@@ -59,12 +65,12 @@ def extract_features(text):
     m_dur = _dur_re.search(t)
     duration = 0
     if m_dur:
-        duration = int(m_dur.group(1)) * (12 if m_dur.group(2) == "years" else 1)
+        duration = number_value(m_dur.group(1)) * (12 if m_dur.group(2).startswith("year") else 1)
     penalty = parse_amount(t)
     return {
         "word_count": len(t.split()),
         "shall_count": len(re.findall(r"\bshall\b", t)),
-        "days_period": int(m_days.group(1)) if m_days else 0,
+        "days_period": number_value(m_days.group(1)) if m_days else 0,
         "duration_months": duration,
         "log_penalty": round(math.log10(penalty + 1), 4),
         "one_sided_count": sum(t.count(p) for p in ONE_SIDED_PHRASES),
