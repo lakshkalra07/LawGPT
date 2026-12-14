@@ -65,6 +65,28 @@ def review_flags(text):
     return [label for label, pattern in REVIEW_RULES.items() if re.search(pattern, text, re.I)]
 
 
+HEADING_TYPES = {
+    "Payment": r"payment(?: terms| schedule)?|fees(?: and payment)?",
+    "Confidentiality": r"confidentiality|non-disclosure",
+    "Termination": r"termination",
+    "Intellectual Property": r"intellectual property(?: rights)?",
+    "Indemnification": r"indemnification|indemnity",
+    "Non-Compete": r"non[- ]compete",
+    "Dispute Resolution": r"dispute resolution|arbitration",
+    "Governing Law": r"governing law",
+    "Limitation of Liability": r"limitation of liability",
+    "Other — Scope of Services": r"scope of services|scope of work",
+    "Other — Amendment": r"amendment(?: of agreement)?|modifications",
+}
+
+def heading_type(text):
+    prefix = re.match(r"^(?:\d+(?:\.\d+)*[.)]?\s+|(?:clause|article|section)\s+\d+[.:]?\s+)", text, re.I)
+    if prefix:
+        for label, pattern in HEADING_TYPES.items():
+            if re.match(r"(?:" + pattern + r")\b", text[prefix.end():], re.I):
+                return label
+    return None
+
 class DraftAnalyser:
     def __init__(self, models_dir=MODELS):
         self.clf = joblib.load(os.path.join(models_dir, "clause_classifier.joblib"))
@@ -81,12 +103,23 @@ class DraftAnalyser:
             return None, 0.0
         nn = NearestNeighbors(n_neighbors=1, metric="cosine").fit(self.bank_X[idx])
         d, i = nn.kneighbors(self.vec.transform([text]))
-        return self.bank.iloc[idx[i[0, 0]]]["clause_text"], float(1 - d[0, 0])
+        similarity = float(1 - d[0, 0])
+        candidate = self.bank.iloc[idx[i[0, 0]]]["clause_text"]
+        if similarity < 0.40 or review_flags(candidate) or flagged_phrases(candidate):
+            return None, similarity
+        return candidate, similarity
 
     def analyse_clause(self, text):
         proba = self.clf.predict_proba([text])[0]
         order = np.argsort(proba)[::-1]
         ctype, conf = self.clf.classes_[order[0]], float(proba[order[0]])
+        ml_type = ctype
+        heading = heading_type(text)
+        if heading:
+            ctype = heading
+            conf = float(proba[list(self.clf.classes_).index(ctype)]) if ctype in self.clf.classes_ else 0.0
+        elif conf < 0.35:
+            ctype = "Uncertain"
         feats = pd.DataFrame([extract_features(text)])[FEATURE_COLUMNS]
         score = float(np.clip(self.reg.predict(feats)[0], 0, 100))
         level = self.risk_clf.predict(feats)[0]
@@ -97,13 +130,14 @@ class DraftAnalyser:
             level = "High"
         out = {
             "text": text, "clause_type": ctype, "confidence": conf,
-            "runner_up": self.clf.classes_[order[1]],
+            "runner_up": self.clf.classes_[order[1]], "ml_type": ml_type,
+            "ml_confidence": float(proba[order[0]]), "heading_type": heading,
             "risk_score": round(score, 1), "risk_level": level,
             "flags": list(dict.fromkeys(flagged_phrases(text) + warnings)),
             "review_flags": warnings, "ml_score": ml_score, "ml_level": ml_level, "features": feats.iloc[0].to_dict(),
             "suggestion": None, "similarity": None,
         }
-        if score >= 50 or level == "High":
+        if (score >= 50 or level == "High") and ctype in self.clf.classes_:
             out["suggestion"], out["similarity"] = self.safer_alternative(text, ctype)
         return out
 
@@ -130,7 +164,7 @@ class DraftAnalyser:
         # overall: average pulled towards the worst clause (one terrible clause matters)
         overall = round(0.5 * np.mean(scores) + 0.5 * max(scores), 1)
         level = "Low" if overall < 35 else ("Medium" if overall < 60 else "High")
-        present = {c["clause_type"] for c in clauses}
+        present = {c["clause_type"] for c in clauses if c["clause_type"] in self.clf.classes_}
         return {"clauses": clauses, "skipped": [s["text"] for s in skipped],
                 "overall_score": overall, "overall_level": level,
                 "present_types": sorted(present), "missing": self.recommend_missing(present)}
