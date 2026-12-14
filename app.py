@@ -28,7 +28,7 @@ def load():
 
 st.title("⚖️ LawGPT")
 st.caption("Contract draft analyser built with classical ML (TF-IDF + Logistic Regression, Polynomial "
-           "Regression, Random Forest, Apriori/FP-Growth, KNN). Runs fully offline. Not legal advice.")
+           "Regression, Random Forest, Apriori/FP-Growth, KNN). Analysis runs on local models without external AI APIs. Not legal advice.")
 
 with st.sidebar:
     st.header("Input")
@@ -71,6 +71,8 @@ draft = st.text_area("Paste your contract draft (separate clauses with blank lin
                      value=default, height=260)
 
 if st.button("Analyse draft", type="primary") and draft.strip():
+    if "expected risk:" in draft.lower():
+        st.info("Expected-risk test annotations are excluded from clause analysis.")
     rep = load().analyse(draft)
     if not rep["clauses"]:
         st.warning("No clauses found — make sure each clause is a full sentence or paragraph.")
@@ -80,15 +82,15 @@ if st.button("Analyse draft", type="primary") and draft.strip():
     c1.metric("Overall risk", f"{rep['overall_score']}/100", rep["overall_level"], delta_color="off")
     c2.metric("Clauses", len(rep["clauses"]))
     c3.metric("High-risk clauses", sum(c["risk_level"] == "High" for c in rep["clauses"]))
-    c4.metric("One-sided phrases", sum(len(c["flags"]) for c in rep["clauses"]))
+    c4.metric("Review flags", sum(len(c["flags"]) for c in rep["clauses"]))
 
     summary = pd.DataFrame([{"#": i, "Clause type": c["clause_type"], "Confidence": f"{c['confidence']:.0%}",
                              "Risk score": c["risk_score"], "Risk level": c["risk_level"]}
                             for i, c in enumerate(rep["clauses"], 1)])
     high_count = sum(c["risk_level"] == "High" for c in rep["clauses"])
-    if high_count >= 2:
+    if high_count >= 1:
         st.error(f"Priority review: {high_count} high-risk clauses detected. The aggregate score may conceal individual risks.")
-    st.caption("Aggregate score combines mean and maximum clause scores. Rule-based flags can raise individual scores to 70; this is a heuristic, not a calibrated legal risk probability.")
+    st.caption("Aggregate score combines mean and maximum clause scores. Rule-based flags and completeness checks can raise individual scores; this is a heuristic, not a calibrated legal risk probability.")
     chart = alt.Chart(summary).mark_bar().encode(
         x=alt.X("#:O", title="Clause number"),
         y=alt.Y("Risk score:Q", scale=alt.Scale(domain=[0, 100])),
@@ -111,7 +113,12 @@ if st.button("Analyse draft", type="primary") and draft.strip():
             st.write(f"Original ML risk: {c['ml_score']}/100 ({c['ml_level']}) · Final risk: {c['risk_score']}/100 ({c['risk_level']})")
             if c.get("review_flags"):
                 st.caption("Rule-based review triggers: " + ", ".join(c["review_flags"]))
+            st.caption("Recognised categories: " + ", ".join(c.get("categories", [c["clause_type"]])))
             st.write(c["text"])
+            for check in c.get("completeness", []):
+                st.warning("Review completeness: " + check)
+            for guidance in c.get("guidance", []):
+                st.info("Revision guidance (not replacement legal text): " + guidance)
             if c["flags"]:
                 st.error("One-sided wording: " + ", ".join(f"“{f}”" for f in c["flags"]))
             if c["suggestion"]:
@@ -123,8 +130,10 @@ if st.button("Analyse draft", type="primary") and draft.strip():
                        ", ".join(f"{k}={v:g}" for k, v in c["features"].items()))
 
     st.subheader("Clauses you may be missing")
+    if rep.get("checklist"):
+        st.caption("Contract-type checklist (heuristic, not association-rule confidence): " + ", ".join(rep["checklist"]))
     if rep["missing"]:
         st.table(pd.DataFrame([{"Suggested clause": m, "Rule confidence": f"{conf:.0%}", "Because draft has": why}
                                for m, conf, why in rep["missing"]]))
     else:
-        st.success("No commonly co-occurring clause appears to be missing.")
+        st.success("No additional clause suggested by the learned association rules.")
