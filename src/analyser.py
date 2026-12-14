@@ -101,13 +101,22 @@ class DraftAnalyser:
         idx = np.where(self.bank["clause_type"] == ctype)[0]
         if len(idx) == 0:
             return None, 0.0
-        nn = NearestNeighbors(n_neighbors=1, metric="cosine").fit(self.bank_X[idx])
-        d, i = nn.kneighbors(self.vec.transform([text]))
-        similarity = float(1 - d[0, 0])
-        candidate = self.bank.iloc[idx[i[0, 0]]]["clause_text"]
-        if similarity < 0.40 or review_flags(candidate) or flagged_phrases(candidate):
-            return None, similarity
-        return candidate, similarity
+        nn = NearestNeighbors(n_neighbors=min(20, len(idx)), metric="cosine").fit(self.bank_X[idx])
+        distances, indices = nn.kneighbors(self.vec.transform([text]))
+        for distance, index in zip(distances[0], indices[0]):
+            similarity = float(1 - distance)
+            if similarity < 0.40:
+                break
+            candidate = self.bank.iloc[idx[index]]["clause_text"]
+            if review_flags(candidate) or flagged_phrases(candidate):
+                continue
+            features = pd.DataFrame([extract_features(candidate)])[FEATURE_COLUMNS]
+            if self.risk_clf.predict(features)[0] != "Low" or self.reg.predict(features)[0] >= 35:
+                continue
+            if self.clf.predict([candidate])[0] != ctype:
+                continue
+            return candidate, similarity
+        return None, None
 
     def analyse_clause(self, text):
         proba = self.clf.predict_proba([text])[0]
