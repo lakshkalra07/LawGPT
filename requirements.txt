@@ -8,3 +8,6 @@ mlxtend>=0.23
 joblib
 streamlit>=1.30
 jupyter
+pypdf>=5,<7
+python-docx>=1.1,<2
+altair>=5,<7
